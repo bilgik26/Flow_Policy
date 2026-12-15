@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # Evaluate a trained LIBERO checkpoint and save videos locally.
 #
+# This is the "seen_unseen" method: part of each suite's LIBERO tasks are
+# held out of training and rolled out live as "unseen", a subset of the
+# trained-on tasks are rolled out as "seen" (see maniflow/env_runner/
+# libero_runner.py's LiberoRunner docstring). For the newer
+# "libero_plus_robustness" method (train on ALL LIBERO data, measure
+# robustness via LIBERO-plus perturbation rollouts instead), use
+# scripts/eval_checkpoint_libero_plus.sh instead -- it needs a separate venv
+# (.venv-libero-plus) since LIBERO-plus replaces vanilla LIBERO's `libero`
+# package. See docs/setup_and_train_libero_plus.md.
+#
 # Usage:
 #   bash scripts/eval_checkpoint_libero.sh [gpu_id] [training_dir] [eval_mode] [task_suite] [full_suite]
 #

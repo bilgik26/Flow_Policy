@@ -137,6 +137,23 @@ class LiberoDaliLoader:
         self.pad_before = dataset.pad_before
         self.use_wrist_image = dataset.use_wrist_image
         self.image_size = dataset.image_size
+        # Inter-chunk SRA teacher (see LiberoImageDataset's docstring / the
+        # decord path in libero_dataset.py): read from the already-constructed
+        # dataset the same way self.horizon/self.pad_before above are, rather
+        # than a separate constructor arg. 0 (default, no attribute on older
+        # pickled datasets either) reproduces the original single-window
+        # decode below exactly. When > 0, self.window_len frames are decoded
+        # per sample in one DALI read and split into the student's window
+        # ([:horizon]) and the teacher's time-shifted window
+        # ([shift:shift+horizon]) -- see _pad_and_layout/__iter__.
+        self.chunk_shift_steps = getattr(dataset, "sra_teacher_chunk_shift_steps", 0)
+        self.window_len = self.horizon + self.chunk_shift_steps
+        # See LiberoImageDataset's use_qwen_embed_cache / QwenObsEncoder: when
+        # the wrapped dataset was built with the cache enabled, every episode
+        # carries qwen_embeds and we gather+yield obs["qwen_embed"] the same
+        # way as agent_pos below, letting QwenObsEncoder skip its own forward
+        # pass under DALI too.
+        self._has_qwen_embed_cache = bool(dataset._episodes) and dataset._episodes[0].qwen_embeds is not None
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.num_shards = max(1, num_shards)
@@ -157,7 +174,7 @@ class LiberoDaliLoader:
             ep = self.dataset._episodes[ep_i]
             T = ep.length
             start = center - self.pad_before
-            end = start + self.horizon
+            end = start + self.window_len
             read_start = max(0, start)
             pad_before_amt = max(0, -start)
             real_len = min(T, end) - read_start  # always >= 1, see module docstring's padding note
@@ -203,7 +220,7 @@ class LiberoDaliLoader:
         # read_start all the way to the end of the file as *multiple*
         # sequence_length-sized chunks (repeating this row's label once per
         # chunk) instead of the single window we want; pad_sequences=True
-        # then fills the [real_len, horizon) tail of that single window.
+        # then fills the [real_len, window_len) tail of that single window.
         with open(path, "w") as f:
             for i, rec_i in enumerate(shard):
                 r = self._records[rec_i]
@@ -212,11 +229,14 @@ class LiberoDaliLoader:
 
     def _pad_and_layout(self, frames_gpu: torch.Tensor, shard: List[int], batch_start: int) -> torch.Tensor:
         """
-        frames_gpu: (B, F, H, W, C) uint8, F == self.horizon, row j holds
-        `real_len` real decoded frames starting at slot 0 followed by
-        unwanted filler (see module docstring). Returns (B, F, C, H, W)
-        float32 in [0, 1], 180-rotated (matches libero_dataset.py's
-        img[::-1, ::-1] convention for these upside-down source videos).
+        frames_gpu: (B, F, H, W, C) uint8, F == self.window_len (== self.horizon
+        when sra_teacher_chunk_shift_steps is 0), row j holds `real_len` real
+        decoded frames starting at slot 0 followed by unwanted filler (see
+        module docstring). Returns (B, F, C, H, W) float32 in [0, 1],
+        180-rotated (matches libero_dataset.py's img[::-1, ::-1] convention
+        for these upside-down source videos). Callers slice out the
+        student's [:horizon] and (when shifted) teacher's
+        [shift:shift+horizon] sub-windows from this — see __iter__.
         """
         B = frames_gpu.shape[0]
         out_rows = []
@@ -224,9 +244,9 @@ class LiberoDaliLoader:
             rec = self._records[shard[batch_start + j]]
             pad_before_amt = rec["pad_before_amt"]
             real_len = rec["real_len"]
-            pad_after_amt = self.horizon - pad_before_amt - real_len
+            pad_after_amt = self.window_len - pad_before_amt - real_len
             if pad_before_amt == 0 and pad_after_amt == 0:
-                out_rows.append(frames_gpu[j, : self.horizon])
+                out_rows.append(frames_gpu[j, : self.window_len])
                 continue
             real = frames_gpu[j, :real_len]
             parts = []
@@ -242,6 +262,8 @@ class LiberoDaliLoader:
         return frames.float() / 255.0
 
     def _gather_action_state(self, shard: List[int], batch_start: int):
+        """Returns (B, window_len, ...) actions/states -- see _pad_and_layout's
+        docstring for how callers split this into the student/teacher windows."""
         actions_batch = []
         states_batch = []
         for j in range(self.batch_size):
@@ -249,13 +271,27 @@ class LiberoDaliLoader:
             ep = self.dataset._episodes[rec["ep_i"]]
             T = ep.length
             start = rec["center"] - self.pad_before
-            end = start + self.horizon
+            end = start + self.window_len
             frame_ts = [max(0, min(t, T - 1)) for t in range(start, end)]
             actions_batch.append(np.stack([ep.actions[t] for t in frame_ts]))
             states_batch.append(np.stack([ep.states[t] for t in frame_ts]))
         actions = torch.from_numpy(np.stack(actions_batch, axis=0))
         states = torch.from_numpy(np.stack(states_batch, axis=0))
         return actions, states
+
+    def _gather_qwen_embed(self, shard: List[int], batch_start: int) -> torch.Tensor:
+        """Mirrors _gather_action_state above, indexing ep.qwen_embeds
+        instead of ep.actions/ep.states. Returns (B, window_len, hidden_size)."""
+        embed_batch = []
+        for j in range(self.batch_size):
+            rec = self._records[shard[batch_start + j]]
+            ep = self.dataset._episodes[rec["ep_i"]]
+            T = ep.length
+            start = rec["center"] - self.pad_before
+            end = start + self.window_len
+            frame_ts = [max(0, min(t, T - 1)) for t in range(start, end)]
+            embed_batch.append(np.stack([ep.qwen_embeds[t] for t in frame_ts]))
+        return torch.from_numpy(np.stack(embed_batch, axis=0))
 
     def __iter__(self):
         shard = self._shard_indices_for_epoch(self._epoch)
@@ -264,7 +300,7 @@ class LiberoDaliLoader:
         image_list_path = os.path.join(self._tmp_dir, f"image_shard{self.shard_id}.txt")
         self._write_file_list(image_list_path, shard, "image_path")
         image_pipe = _build_video_pipe(
-            image_list_path, self.horizon, self.image_size, self.batch_size,
+            image_list_path, self.window_len, self.image_size, self.batch_size,
             self.num_threads, self.device_id, self.seed + self._epoch,
         )
 
@@ -273,14 +309,16 @@ class LiberoDaliLoader:
             wrist_list_path = os.path.join(self._tmp_dir, f"wrist_shard{self.shard_id}.txt")
             self._write_file_list(wrist_list_path, shard, "wrist_path")
             wrist_pipe = _build_video_pipe(
-                wrist_list_path, self.horizon, self.image_size, self.batch_size,
+                wrist_list_path, self.window_len, self.image_size, self.batch_size,
                 self.num_threads, self.device_id, self.seed + self._epoch,
             )
 
         device = torch.device(f"cuda:{self.device_id}")
-        raw_shape = (self.batch_size, self.horizon, self.image_size, self.image_size, 3)
+        raw_shape = (self.batch_size, self.window_len, self.image_size, self.image_size, 3)
         image_buf = torch.empty(raw_shape, dtype=torch.uint8, device=device)
         wrist_buf = torch.empty(raw_shape, dtype=torch.uint8, device=device) if wrist_pipe else None
+
+        shift = self.chunk_shift_steps
 
         for b in range(n_batches):
             batch_start = b * self.batch_size
@@ -291,18 +329,29 @@ class LiberoDaliLoader:
             assert (labels == np.arange(batch_start, batch_start + self.batch_size)).all(), (
                 "DALI image reader row order drifted from the expected file_list order"
             )
-            image = self._pad_and_layout(image_buf, shard, batch_start)
+            image_full = self._pad_and_layout(image_buf, shard, batch_start)  # (B, window_len, C, H, W)
 
-            obs: Dict[str, torch.Tensor] = {"image": image}
+            wrist_full = None
             if wrist_pipe is not None:
                 w_frames, w_labels = wrist_pipe.run()
                 feed_ndarray(w_frames.as_tensor(), wrist_buf)
                 w_labels_np = w_labels.as_cpu().as_array().reshape(-1)
                 assert (w_labels_np == labels).all(), "image/wrist_image row misalignment"
-                obs["wrist_image"] = self._pad_and_layout(wrist_buf, shard, batch_start)
+                wrist_full = self._pad_and_layout(wrist_buf, shard, batch_start)
 
-            actions, states = self._gather_action_state(shard, batch_start)
-            obs["agent_pos"] = states
+            actions_full, states_full = self._gather_action_state(shard, batch_start)  # (B, window_len, ...)
+            embed_full = self._gather_qwen_embed(shard, batch_start) if self._has_qwen_embed_cache else None
+
+            obs: Dict[str, torch.Tensor] = {
+                "image": image_full[:, : self.horizon],
+                "agent_pos": states_full[:, : self.horizon],
+            }
+            if wrist_full is not None:
+                obs["wrist_image"] = wrist_full[:, : self.horizon]
+            if embed_full is not None:
+                obs["qwen_embed"] = embed_full[:, : self.horizon]
+            action = actions_full[:, : self.horizon]
+
             # Not tensorized -- mirrors LiberoImageDataset.__getitem__'s
             # "task_name" (see its docstring); language_conditioned policies
             # read this as a (B,)-length list of strings.
@@ -317,4 +366,21 @@ class LiberoDaliLoader:
                 self.dataset._episodes[self._records[shard[batch_start + j]]["ep_i"]].task_suite_name
                 for j in range(self.batch_size)
             ]
-            yield {"obs": obs, "action": actions}
+
+            batch_out = {"obs": obs, "action": action}
+            if shift > 0:
+                # Mirrors LiberoImageDataset.__getitem__'s "obs_shifted"/
+                # "action_shifted" -- the SRA inter-chunk teacher's own,
+                # temporally shifted window (see maniflow_image_policy.py's
+                # _prepare_sra_teacher_chunk).
+                obs_shifted: Dict[str, torch.Tensor] = {
+                    "image": image_full[:, shift : shift + self.horizon],
+                    "agent_pos": states_full[:, shift : shift + self.horizon],
+                }
+                if wrist_full is not None:
+                    obs_shifted["wrist_image"] = wrist_full[:, shift : shift + self.horizon]
+                if embed_full is not None:
+                    obs_shifted["qwen_embed"] = embed_full[:, shift : shift + self.horizon]
+                batch_out["obs_shifted"] = obs_shifted
+                batch_out["action_shifted"] = actions_full[:, shift : shift + self.horizon]
+            yield batch_out

@@ -1,0 +1,74 @@
+name: libero_all4_plus
+
+# "libero_plus_robustness" method (see docs/setup_and_train_libero_plus.md):
+# unlike libero_all4's "seen_unseen" method, every episode of every LIBERO
+# task goes to training (val_tasks_per_suite: 0 below) -- there is no
+# held-out LIBERO task and no val_loss. Robustness is instead measured every
+# rollout by LiberoRunner's env_runner.perturbation_suites mode: LIBERO-plus
+# perturbation-variant rollouts, 10 fixed (seed-sampled, same variants every
+# time) episodes per perturbation category, reported as
+# mean_<category>_success_rates. Runs ONLY in the .venv-libero-plus venv
+# (LIBERO-plus replaces vanilla LIBERO's `libero` package -- the two cannot
+# coexist in one venv), via scripts/train_eval_libero_plus.sh /
+# scripts/eval_checkpoint_libero_plus.sh.
+use_wrist_image: true
+
+shape_meta:
+  obs:
+    image:
+      shape: [3, 256, 256]
+      type: rgb
+      horizon: ${n_obs_steps}
+    wrist_image:
+      shape: [3, 256, 256]
+      type: rgb
+      horizon: ${n_obs_steps}
+    agent_pos:
+      shape: [8]
+      type: low_dim
+      horizon: ${n_obs_steps}
+  action:
+    shape: [7]
+
+task_suite_name: libero_all4_plus
+
+# One LeRobot dataset root per suite (each itself containing one dataset per
+# task, auto-discovered by LiberoImageDataset._discover_lerobot_dirs) — all
+# four are loaded and mixed into a single training set. Same underlying
+# LIBERO demonstration data as libero_all4 -- only the train/val split and
+# the rollout eval method differ.
+dataset_base_path:
+  - /home/bilgehan.sakai/Flow_Policy/data/libero/datasets/lerobot/libero_spatial
+  - /home/bilgehan.sakai/Flow_Policy/data/libero/datasets/lerobot/libero_object
+  - /home/bilgehan.sakai/Flow_Policy/data/libero/datasets/lerobot/libero_goal
+  - /home/bilgehan.sakai/Flow_Policy/data/libero/datasets/lerobot/libero_10
+
+dataset:
+  _target_: maniflow.dataset.libero_dataset.LiberoImageDataset
+  dataset_dirs: ${task.dataset_base_path}
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  sra_teacher_chunk_shift_steps: ${sra_teacher_chunk_shift_steps}
+  seed: ${training.seed}
+  val_tasks_per_suite: 0   # 0 == every episode trains, none held out (see libero_dataset.py)
+  image_size: 256
+  task_name: ${name}
+  use_wrist_image: ${task.use_wrist_image}
+
+env_runner:
+  _target_: maniflow.env_runner.libero_runner.LiberoRunner
+  perturbation_suites: [libero_spatial, libero_object, libero_goal, libero_10]
+  # Episodes sampled per LIBERO-plus perturbation category (fixed by
+  # category_split_seed, independent of training.seed) -- e.g. to raise it
+  # for a more thorough one-off eval: task.env_runner.episodes_per_category=50
+  episodes_per_category: 10
+  category_split_seed: 0
+  n_obs_steps: ${n_obs_steps}
+  n_action_steps: ${n_action_steps}
+  num_open_loop_steps: 8
+  image_size: 256
+  num_steps_wait: 10
+  max_episode_steps: null    # null -> LiberoEnv.TASK_MAX_STEPS[task_suite_name], per suite
+  fps: 20
+  tqdm_interval_sec: 1.0

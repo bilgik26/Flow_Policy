@@ -36,6 +36,9 @@ Returns Flow_Policy's expected format:
     task_suite_name: str, the episode's LIBERO suite (not tensorized --
                  used to bucket per-suite val_loss for multi-suite mixes
                  like libero_all4, see train_maniflow_libero_workspace.py)
+    qwen_embed:  (T, hidden_size) float32, precomputed QwenObsEncoder
+                 embeddings -- only present when use_qwen_embed_cache=True
+                 (see scripts/precompute_qwen_embeddings.py)
   action:        (T, 7)        float32
 """
 
@@ -154,6 +157,7 @@ class _Episode:
         "length",
         "language_instruction",
         "task_suite_name",
+        "qwen_embeds",
     )
 
     def __init__(
@@ -164,11 +168,17 @@ class _Episode:
         length,
         language_instruction="libero",
         task_suite_name="libero",
+        qwen_embeds=None,
     ):
         self.actions = actions            # (T, ACTION_DIM) float32
         self.states = states              # (T, STATE_DIM)  float32
         self.video_paths = video_paths    # dict: image_key -> path str
         self.length = length
+        # Precomputed Qwen joint image+text embeddings, (T, hidden_size)
+        # float32, one per raw frame -- see QwenObsEncoder and
+        # scripts/precompute_qwen_embeddings.py. None unless the dataset was
+        # built with use_qwen_embed_cache=True.
+        self.qwen_embeds = qwen_embeds
         # Natural-language task instruction, e.g. "put the bowl on the
         # plate" -- identical string to LiberoEnv.task_description (both
         # come from LIBERO's task.language, see libero_wrapper.py and
@@ -213,18 +223,24 @@ class LiberoImageDataset(BaseDataset):
         Fraction of episodes held out for validation. Ignored when
         ``val_tasks_per_suite`` is set.
     val_tasks_per_suite : int or None
-        If set, overrides the ratio-based split above with a *task-level*
-        split: per suite, this many whole LIBERO tasks (all their episodes)
-        are held out entirely for validation, and the rest are used
-        entirely for training -- e.g. for libero_all4, 2 of each suite's 10
-        tasks go to val, 8 to train, rather than every task contributing a
-        few val episodes each. Which task_ids are held out is computed by
-        ``maniflow.common.libero_task_split.split_train_val_tasks`` from
-        ``task_split_seed`` below (not ``seed``), matching what
+        If set to a positive int, overrides the ratio-based split above with
+        a *task-level* split: per suite, this many whole LIBERO tasks (all
+        their episodes) are held out entirely for validation, and the rest
+        are used entirely for training -- e.g. for libero_all4, 2 of each
+        suite's 10 tasks go to val, 8 to train, rather than every task
+        contributing a few val episodes each. Which task_ids are held out is
+        computed by ``maniflow.common.libero_task_split.split_train_val_tasks``
+        from ``task_split_seed`` below (not ``seed``), matching what
         ``LiberoRunner``'s "unseen" rollout eval independently computes
         with the same suite name/count/seed -- so the dataset's held-out
         tasks and the runner's "unseen" rollout tasks are always the same
         tasks, without the two needing to communicate directly.
+        If set to ``0`` (e.g. libero_all4_plus, whose robustness eval comes
+        from LIBERO-plus rollouts instead of held-out LIBERO tasks), every
+        episode goes to training and none to validation -- without touching
+        the live ``libero`` benchmark package at all, since which package is
+        installed (vanilla vs LIBERO-plus, see libero_plus_split.py) is
+        irrelevant when nothing is actually held out.
     task_split_seed : int
         RNG seed for the ``val_tasks_per_suite`` split, deliberately
         separate from ``seed`` so which tasks are held out stays identical
@@ -243,6 +259,28 @@ class LiberoImageDataset(BaseDataset):
         policy's shape_meta (see task/*.yaml's use_wrist_image, applied by
         train_maniflow_libero_workspace.py) or the obs_encoder will look up
         a key this dataset never produces.
+    use_qwen_embed_cache : bool
+        If True, load the precomputed per-frame Qwen joint image+text
+        embedding for every episode from ``{ds_dir}/qwen_embed/episode_*.npy``
+        (see scripts/precompute_qwen_embeddings.py) and include it as
+        obs["qwen_embed"] — QwenObsEncoder then skips its own Qwen forward
+        pass entirely and uses this directly (see its forward()). Raises if
+        the cache file for an episode is missing or its length doesn't match
+        the episode's, since a silently-skipped or stale cache would be a
+        correctness bug, not a recoverable condition. False (default) never
+        touches the cache and always runs Qwen live.
+    sra_teacher_chunk_shift_steps : int
+        0 (default): each sample only returns the usual "obs"/"action"
+        window. If > 0, each sample *additionally* returns "obs_shifted"/
+        "action_shifted" -- the same horizon-length window but starting this
+        many raw timesteps later in the same episode -- for
+        ManiFlowTransformerImagePolicy's inter-chunk SRA teacher
+        (``policy.sra_teacher_chunk_shift_steps``, see maniflow_image_policy.py
+        and docs/sra_dts_as.md). Implemented by decoding
+        ``horizon + sra_teacher_chunk_shift_steps`` frames in one call and
+        slicing both windows out of it, so the shared frames aren't decoded
+        twice. Frame indices are clamped the same way as the base window near
+        episode boundaries.
     """
 
     def __init__(
@@ -259,6 +297,8 @@ class LiberoImageDataset(BaseDataset):
         image_size: int = 256,
         task_name: Optional[str] = None,
         use_wrist_image: bool = True,
+        sra_teacher_chunk_shift_steps: int = 0,
+        use_qwen_embed_cache: bool = False,
     ):
         super().__init__()
 
@@ -271,6 +311,10 @@ class LiberoImageDataset(BaseDataset):
         self.image_size = image_size
         self.task_name = task_name or "libero"
         self.use_wrist_image = use_wrist_image
+        assert sra_teacher_chunk_shift_steps >= 0, \
+            f"sra_teacher_chunk_shift_steps must be >= 0, got {sra_teacher_chunk_shift_steps}"
+        self.sra_teacher_chunk_shift_steps = sra_teacher_chunk_shift_steps
+        self.use_qwen_embed_cache = use_qwen_embed_cache
 
         # ── Load all episodes ──────────────────────────────────────────────
         # Each dataset_dirs entry is one suite root (e.g. ".../libero_spatial");
@@ -282,12 +326,17 @@ class LiberoImageDataset(BaseDataset):
             suite_name = pathlib.Path(ds_dir).name
             for resolved in _discover_lerobot_dirs(pathlib.Path(ds_dir)):
                 cprint(f"Loading LiberoDataset from {resolved}", "green")
-                all_episodes.extend(self._load_dir(resolved, suite_name))
+                all_episodes.extend(self._load_dir(resolved, suite_name, use_qwen_embed_cache))
         cprint(f"Total episodes: {len(all_episodes)}", "green")
 
         # ── Train / val split ──────────────────────────────────────────────
         n = len(all_episodes)
-        if val_tasks_per_suite is not None:
+        if val_tasks_per_suite == 0:
+            # e.g. libero_all4_plus: nothing held out, so skip touching the
+            # live `libero` benchmark package entirely -- whichever one is
+            # installed (vanilla vs LIBERO-plus) doesn't matter here.
+            val_set = set()
+        elif val_tasks_per_suite is not None:
             # Task-level split: per suite, val_tasks_per_suite whole tasks
             # (all their episodes) go to val, the rest go entirely to
             # train. Which task_ids are held out is a pure function of
@@ -359,7 +408,9 @@ class LiberoImageDataset(BaseDataset):
     # ─── Internal helpers ───────────────────────────────────────────────────
 
     @staticmethod
-    def _load_dir(ds_dir: pathlib.Path, task_suite_name: str = "libero") -> List[_Episode]:
+    def _load_dir(
+        ds_dir: pathlib.Path, task_suite_name: str = "libero", use_qwen_embed_cache: bool = False
+    ) -> List[_Episode]:
         info = json.loads((ds_dir / "meta" / "info.json").read_text())
         chunks_size = info.get("chunks_size", 1000)
         # Every LeRobot dir discovered here holds exactly one LIBERO task
@@ -400,6 +451,15 @@ class LiberoImageDataset(BaseDataset):
                 else:
                     states = np.zeros((ep_len, STATE_DIM), dtype=np.float32)
 
+                qwen_embeds = None
+                if use_qwen_embed_cache:
+                    embed_path = ds_dir / "qwen_embed" / f"{ep_str}.npy"
+                    qwen_embeds = np.load(embed_path)
+                    assert qwen_embeds.shape[0] == ep_len, (
+                        f"qwen_embed cache {embed_path} has {qwen_embeds.shape[0]} frames, "
+                        f"episode has {ep_len} — stale cache, re-run scripts/precompute_qwen_embeddings.py"
+                    )
+
                 episodes.append(
                     _Episode(
                         actions,
@@ -408,6 +468,7 @@ class LiberoImageDataset(BaseDataset):
                         ep_len,
                         language_instruction,
                         task_suite_name,
+                        qwen_embeds,
                     )
                 )
         return episodes
@@ -469,33 +530,59 @@ class LiberoImageDataset(BaseDataset):
         ep = self._episodes[ep_i]
         T = ep.length
 
-        # Window: [center - pad_before, center - pad_before + horizon)
+        # Window: [center - pad_before, center - pad_before + horizon), plus
+        # sra_teacher_chunk_shift_steps extra trailing frames when the SRA
+        # inter-chunk teacher is enabled, so the shifted window (below) can
+        # be sliced out of the same decode call instead of decoding twice.
+        shift = self.sra_teacher_chunk_shift_steps
         start = center - self.pad_before
-        end = start + self.horizon
+        end = start + self.horizon + shift
 
         # Clamp frame indices to valid range
         frame_indices = [max(0, min(t, T - 1)) for t in range(start, end)]
 
-        images = _decode_video_frames(ep.video_paths["image"], frame_indices, self.image_size)
+        images_full = _decode_video_frames(ep.video_paths["image"], frame_indices, self.image_size)
+        actions_full = np.stack([ep.actions[max(0, min(t, T - 1))] for t in range(start, end)])
+        states_full = np.stack([ep.states[max(0, min(t, T - 1))] for t in range(start, end)])
+        wrist_full = None
+        if self.use_wrist_image:
+            # wrist camera costs about as much decode time as "image" above —
+            # skipped entirely (not just unused) when use_wrist_image=False.
+            wrist_full = _decode_video_frames(
+                ep.video_paths["wrist_image"], frame_indices, self.image_size
+            )
 
-        actions = np.stack([ep.actions[max(0, min(t, T - 1))] for t in range(start, end)])
-        states = np.stack([ep.states[max(0, min(t, T - 1))] for t in range(start, end)])
+        images = images_full[: self.horizon]
+        actions = actions_full[: self.horizon]
+        states = states_full[: self.horizon]
 
         obs = {
             "image": images,             # (T, C, H, W) float32
             "agent_pos": states,          # (T, 8)       float32
         }
         if self.use_wrist_image:
-            # wrist camera costs about as much decode time as "image" above —
-            # skipped entirely (not just unused) when use_wrist_image=False.
-            obs["wrist_image"] = _decode_video_frames(
-                ep.video_paths["wrist_image"], frame_indices, self.image_size
-            )
+            obs["wrist_image"] = wrist_full[: self.horizon]
+
+        qwen_embed_full = None
+        if ep.qwen_embeds is not None:
+            qwen_embed_full = np.stack([ep.qwen_embeds[max(0, min(t, T - 1))] for t in range(start, end)])
+            obs["qwen_embed"] = qwen_embed_full[: self.horizon]  # (T, hidden_size) float32
 
         data = {
             "obs": obs,
             "action": actions,                # (T, 7)       float32
         }
+        if shift > 0:
+            obs_shifted = {
+                "image": images_full[shift : shift + self.horizon],
+                "agent_pos": states_full[shift : shift + self.horizon],
+            }
+            if self.use_wrist_image:
+                obs_shifted["wrist_image"] = wrist_full[shift : shift + self.horizon]
+            if qwen_embed_full is not None:
+                obs_shifted["qwen_embed"] = qwen_embed_full[shift : shift + self.horizon]
+            data["obs_shifted"] = obs_shifted
+            data["action_shifted"] = actions_full[shift : shift + self.horizon]
         data = dict_apply(data, torch.from_numpy)
         # Not tensorized (dict_apply above only touches numeric arrays):
         # language_conditioned policies read this as a (B,)-length list of

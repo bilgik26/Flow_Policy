@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Train and evaluate Flow_Policy on a LIBERO task suite.
 #
+# For task_suite=libero_all4, this is the "seen_unseen" method: part of each
+# suite's tasks are held out of training and rolled out live as "unseen",
+# a subset of the trained-on tasks are rolled out as "seen". For the newer
+# "libero_plus_robustness" method (train on ALL LIBERO data, measure
+# robustness via LIBERO-plus perturbation rollouts instead), use
+# scripts/train_eval_libero_plus.sh instead -- see
+# docs/setup_and_train_libero_plus.md.
+#
 # Usage:
 #   bash scripts/train_eval_libero.sh [gpu_id(s)] [seed] [exp_name] [mode] [task_suite]
 #

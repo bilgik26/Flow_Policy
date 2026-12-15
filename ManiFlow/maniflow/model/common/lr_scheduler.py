@@ -1,7 +1,10 @@
-from diffusers.optimization import (
-    Union, SchedulerType, Optional,
-    Optimizer, TYPE_TO_SCHEDULER_FUNCTION
-)
+from typing import Optional, Union
+from torch.optim import Optimizer
+# diffusers.optimization depends on huggingface_hub's removed cached_download
+# (see pyproject.toml's transformers==5.15.1 comment, bumped for Qwen3.5
+# support); transformers.optimization is the same get_scheduler/
+# TYPE_TO_SCHEDULER_FUNCTION dispatch table without that broken dependency.
+from transformers.optimization import SchedulerType, TYPE_TO_SCHEDULER_FUNCTION
 
 def get_scheduler(
     name: Union[str, SchedulerType],

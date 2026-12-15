@@ -60,13 +60,16 @@ ManiFlowには空間的なパッチが存在しないため、「トークンの
 | `sra_full_sample_prob` | `0.0` | マスクされたサンプルを単一グループに戻す（潰す）確率 |
 | `sra_teacher_t` | `"sra"` | `"self_flow"` \| `"same"` \| `"sra"` |
 | `sra_loss_type` | `"sml1"` | `"sml1"` \| `"l2"` \| `"l1"` \| `"cos"`（SiTの `Simpleloss` の選択肢） |
+| `sra_teacher_horizon_shift` | `0` | **チャンク内**シフト。0以外（正整数 `N`）にすると、`student_repr[:, t]` を `teacher_repr[:, t]`（同じ行動ホライズン位置）ではなく `teacher_repr[:, t+N]`（同じウィンドウ内の `N` トークン先の位置）にalignする。`0`（デフォルト）は従来通り同じ位置同士のalign |
+| `sra_teacher_chunk_shift_steps` | `0` | **チャンク間**シフト。0以外（正整数 `N`）にすると、teacherはstudentと同じobs/actionウィンドウではなく、同じエピソード内でウィンドウ開始位置が生タイムステップで `N` 先に進んだ、別の（`obs_shifted`/`action_shifted`）ウィンドウを見る。`sra_teacher_horizon_shift` と自由に組み合わせられ、その場合は「チャンク間シフト後のウィンドウの中で、さらにチャンク内シフトを適用する」という意味になる。データセット側（`LiberoImageDataset`/`LiberoDaliLoader`）の対応が必要（下記4節参照）|
 
 新しいメソッド:
 
 - `_sample_sra_group_timesteps` - グループごとに1回 `sample_t(...)` を呼ぶ（DTS）か、DTSがoffの場合は全グループで同じ値を使い回す。
 - `_build_sra_dts_mix` - グループID、グループごとの `x_t`/タイムステップ/`target_t` を構築し、それらを1つの `(B,T,...)` 系列に混合する（`_build_sra_dts_mix` は `SRALoss.__call__` の「maskが `None` でない」分岐のManiFlow版に相当する）。
-- `_compute_sra_teacher_repr` - teacher/EMAのforward計算。`teacher_t` の3モード×`teacher_mask` のon/offの全組み合わせをカバーし、`loss.py` の分岐（`teacher_mask=False` の場合は `teacher_t="self_flow"` のみサポートし、それ以外の組み合わせは `NotImplementedError` を送出するという制限も含めて）と一致させている。これは `SRA/SiT-SRA_DTS_AS` そのままの挙動である。
-- `_sra_align_loss` - `Simpleloss` の移植（sml1/l2/l1/cos）。
+- `_compute_sra_teacher_repr` - teacher/EMAのforward計算。`teacher_t` の3モード×`teacher_mask` のon/offの全組み合わせをカバーし、`loss.py` の分岐（`teacher_mask=False` の場合は `teacher_t="self_flow"` のみサポートし、それ以外の組み合わせは `NotImplementedError` を送出するという制限も含めて）と一致させている。これは `SRA/SiT-SRA_DTS_AS` そのままの挙動である。`x_1`/`vis_cond`/`lang_cond` は呼び出し側から渡される汎用引数のままなので、`sra_teacher_chunk_shift_steps > 0` のときは（下記の）チャンク間シフト後のウィンドウ由来の値がそのまま渡り、この関数自体は変更不要だった。
+- `_prepare_sra_teacher_chunk`（新規） - チャンク間シフト用。`batch['obs_shifted']`/`batch['action_shifted']` を正規化し、student用とは別に `obs_encoder` をもう一度通して、teacher専用の `x_1`/`vis_cond` を作る（studentのvis_condを使い回さない）。`sra_teacher_chunk_shift_steps == 0` のときは呼ばれず、studentの `x_1`/`vis_cond` がそのままteacher側にも使われる（追加コストなし、従来と完全に同じ挙動）。
+- `_sra_align_loss` - `Simpleloss` の移植（sml1/l2/l1/cos）。`sra_teacher_horizon_shift > 0` の場合、loss計算前に行動ホライズン軸に沿って `student_repr`/`teacher_repr` をシフトしてから（両端のはみ出た部分は切り詰めて）比較する。
 
 `compute_loss` は
 `sra_active_mask = self.use_sra and self.sra_num_mask_groups > 1`
@@ -74,6 +77,15 @@ ManiFlowには空間的なパッチが存在しないため、「トークンの
 
 - **`sra_active_mask=True`**: *主となる* flow-matchingのforward計算自体が、DTSで混合された複数ノイズレベルの系列を使う（SiT-SRA_DTS_ASと同様、マスキングがalignment lossだけでなくメインの学習信号そのものを変える）。flow-matchingのターゲット `v = x_1 - x_0` はManiFlowの線形パス上でタイムステップに依存しないため、グループごとの混合は不要。
 - **`sra_active_mask=False`**（デフォルト）: 元の素のSRAのコードパスをそのまま（single timestep、group idsなし、attention separationなし）実行する。唯一の一般化は、元々ハードコードされていた `"sra"` teacherオフセットの代わりに `sra_teacher_t="self_flow"` も選べるようにした点のみ。
+
+## 3.5. チャンク間シフト（`sra_teacher_chunk_shift_steps`）のデータセット側対応
+
+`sra_teacher_horizon_shift`（チャンク内シフト）は1回のforwardで得た `(B,T,D)` 表現の中でトークン位置をずらすだけなので、student/teacherとも同じobs/actionウィンドウ（同じvis_cond）を見ている。これに対し`sra_teacher_chunk_shift_steps`（チャンク間シフト）は、teacherに実際に**別の**（生タイムステップで `N` 先の）obs/actionウィンドウを見せる必要があるため、データセット側の対応が要る。
+
+- **`maniflow/dataset/libero_dataset.py`（`LiberoImageDataset`）**: コンストラクタに `sra_teacher_chunk_shift_steps: int = 0` を追加。`__getitem__` は `horizon + sra_teacher_chunk_shift_steps` フレームを1回のdecodeでまとめて取得し、`[:horizon]` を通常の `obs`/`action`、`[shift:shift+horizon]` を新規の `obs_shifted`/`action_shifted` としてスライスする（`_decode_video_frames` は任意のフレームインデックス列を受け取れるため、共有フレームを2回decodeし直す必要はない）。`shift == 0` なら従来通り `obs_shifted`/`action_shifted` は作られず、挙動・コストとも変化なし。
+- **`maniflow/dataset/libero_dataset_dali.py`（`LiberoDaliLoader`）**: `dataset.sra_teacher_chunk_shift_steps`（`self.horizon`/`self.pad_before` と同様、構築済みの`LiberoImageDataset`から読む）を見て `self.window_len = horizon + shift` を計算し、DALIの `sequence_length`・パディング処理・アクション/状態の取得をすべて `window_len` 分に拡張、`__iter__` の最後で同様に2つの窓へスライスする。decord側と同じロジックをGPUデコード版に写した形。
+- どちらのパスも実データ・実GPU（DALI/NVDEC）で動作確認済み：チャンク間シフトなしの場合との基本ウィンドウの完全一致、DALI版とdecord版のaction/state値の一致（画像はNVDEC由来の既知の微小差のみ）、エピソード終端付近での境界クランプが確認済み。
+- 設定は `maniflow_image_timm_policy_libero.yaml` トップレベルの `sra_teacher_chunk_shift_steps` 1箇所を変えるだけで、`policy.sra_teacher_chunk_shift_steps` と `task.dataset.sra_teacher_chunk_shift_steps`（`libero_10`/`libero_90`/`libero_goal`/`libero_object`/`libero_spatial`/`libero_test`/`libero_all4` の全task yaml）の両方に伝播する。
 
 ## 4. 有効化方法
 
@@ -88,6 +100,8 @@ sra_teacher_mask: true
 sra_full_sample_prob: 0.0
 sra_teacher_t: "self_flow"
 sra_loss_type: "sml1"
+sra_teacher_horizon_shift: 0        # チャンク内シフト
+sra_teacher_chunk_shift_steps: 0    # チャンク間シフト（トップレベル、policy/task.dataset両方に伝播）
 ```
 
 実行例:
@@ -95,6 +109,17 @@ sra_loss_type: "sml1"
 ```bash
 bash scripts/train_eval_libero.sh 0 42 sra_dts_as_run train libero_spatial policy.use_sra=true
 ```
+
+チャンク内シフト・チャンク間シフトを併用する例（teacherがstudentより生タイムステップで3先のウィンドウを見て、その中でさらに2トークン先を比較対象にする）:
+
+```bash
+bash scripts/train_eval_libero.sh 0 42 sra_chunk_shift_run train libero_spatial \
+    policy.use_sra=true \
+    sra_teacher_chunk_shift_steps=3 \
+    policy.sra_teacher_horizon_shift=2
+```
+
+`sra_teacher_chunk_shift_steps` はトップレベルの1箇所（`horizon`/`n_obs_steps` と同じ配線パターン）を上書きするだけでよい — `policy.sra_teacher_chunk_shift_steps: ${sra_teacher_chunk_shift_steps}` と各task yamlの `task.dataset.sra_teacher_chunk_shift_steps: ${sra_teacher_chunk_shift_steps}` が両方ともこの値を参照しているので、自動的に伝播する。`sra_teacher_horizon_shift`（チャンク内シフト）はpolicy専用のパラメータなので `policy.` プレフィックスが必要。
 
 ## 5. 検証内容
 

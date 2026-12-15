@@ -33,6 +33,7 @@ dataset:
   horizon: ${horizon}
   pad_before: ${eval:'${n_obs_steps}-1'}
   pad_after: ${eval:'${n_action_steps}-1'}
+  sra_teacher_chunk_shift_steps: ${sra_teacher_chunk_shift_steps}
   seed: ${training.seed}
   val_ratio: 0.05
   image_size: 256

@@ -16,7 +16,11 @@ dependencies = [
     "zarr==2.12.0",
     "einops==0.8.1",
     "timm",
-    "transformers==4.46.1",
+    # >=5.2 required for Qwen3.5 (Qwen3_5Model / AutoProcessor.apply_chat_template
+    # multimodal support, see maniflow/model/vision_2d/qwen_obs_encoder.py) —
+    # bumped from 4.46.1. diffusers==0.27.2 below predates this transformers
+    # major version; re-check diffusers compatibility if you use it.
+    "transformers==5.15.1",
     "diffusers==0.27.2",
     "accelerate==0.34.2",
     "deepspeed==0.15.1",

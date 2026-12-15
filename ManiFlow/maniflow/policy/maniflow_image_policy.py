@@ -30,6 +30,12 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             qkv_bias=False,
             qk_norm=False,
             block_type="DiTX",
+            # Action patchify: group `action_patch_size` consecutive action-horizon
+            # steps into one DiTX transformer token, (B,T,action_dim) ->
+            # (B,T/action_patch_size,action_dim*action_patch_size), expanded back
+            # after the model's final layer (see DiTX.forward). `horizon` must be
+            # divisible by this value. 1 (default) = no patching.
+            action_patch_size=1,
             obs_encoder: TimmObsEncoder = None,
             language_conditioned=False,
             # consistency flow training parameters
@@ -74,6 +80,25 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             sra_full_sample_prob=0.0,
             sra_teacher_t="sra",
             sra_loss_type="sml1",
+            # Horizon-axis shift for the alignment loss: student_repr[:, t] is
+            # normally aligned with teacher_repr[:, t] (same action-chunk
+            # position). Setting this to a positive integer instead aligns
+            # student_repr[:, t] with teacher_repr[:, t + shift], i.e. the
+            # student's representation at horizon position t is pushed toward
+            # the teacher's representation `shift` action-chunk steps ahead.
+            # 0 (default) reproduces the original same-position alignment.
+            sra_teacher_horizon_shift=0,
+            # Inter-chunk counterpart to sra_teacher_horizon_shift's intra-chunk
+            # (same window) position shift: 0 (default) keeps the teacher on the
+            # *same* observation/action window as the student (current
+            # behavior). N > 0 has the teacher instead see a window whose start
+            # is N raw timesteps later in the same episode ("obs_shifted"/
+            # "action_shifted" in the batch, produced by the dataset when its
+            # own sra_teacher_chunk_shift_steps is set to the same N — see
+            # LiberoImageDataset). Composes freely with sra_teacher_horizon_shift,
+            # which is then applied as a further position shift *within* this
+            # already time-shifted teacher window.
+            sra_teacher_chunk_shift_steps=0,
             **kwargs):
         super().__init__()
 
@@ -118,15 +143,17 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             language_conditioned=language_conditioned,
             use_sra=use_sra,
             attention_separation=sra_attention_separation,
+            patch_size=action_patch_size,
         )
-        
+
         self.obs_encoder = obs_encoder
         self.model = model
-        
+
         self.normalizer = LinearNormalizer()
         self.horizon = horizon
         self.obs_feature_dim = obs_feature_dim
         self.action_dim = action_dim
+        self.action_patch_size = action_patch_size
         self.n_action_steps = n_action_steps
         self.n_obs_steps = n_obs_steps
         self.obs_as_global_cond = obs_as_global_cond
@@ -164,11 +191,25 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         self.sra_full_sample_prob = sra_full_sample_prob
         self.sra_teacher_t = sra_teacher_t
         self.sra_loss_type = sra_loss_type
+        # student_repr/teacher_repr live on the DiTX *token* axis, which is
+        # num_action_patches (= horizon // action_patch_size) once patchify
+        # is active, not the raw horizon -- see _sra_align_loss.
+        num_action_patches = horizon // action_patch_size
+        assert 0 <= sra_teacher_horizon_shift < num_action_patches, \
+            f"sra_teacher_horizon_shift must be in [0, num_action_patches), got " \
+            f"{sra_teacher_horizon_shift} (num_action_patches={num_action_patches}, " \
+            f"horizon={horizon}, action_patch_size={action_patch_size})"
+        self.sra_teacher_horizon_shift = sra_teacher_horizon_shift
+        self.num_action_patches = num_action_patches
+        assert sra_teacher_chunk_shift_steps >= 0, \
+            f"sra_teacher_chunk_shift_steps must be >= 0, got {sra_teacher_chunk_shift_steps}"
+        self.sra_teacher_chunk_shift_steps = sra_teacher_chunk_shift_steps
 
         cprint(f"[ManiFlowTransformerImagePolicy] Initialized with parameters:", "yellow")
         cprint(f"  - horizon: {self.horizon}", "yellow")
         cprint(f"  - n_action_steps: {self.n_action_steps}", "yellow")
         cprint(f"  - n_obs_steps: {self.n_obs_steps}", "yellow")
+        cprint(f"  - action_patch_size: {self.action_patch_size}", "yellow")
         cprint(f"  - num_inference_steps: {self.num_inference_steps}", "yellow")
         cprint(f"  - use_consistency: {self.use_consistency}", "yellow")
         cprint(f"  - flow_batch_ratio: {self.flow_batch_ratio}", "yellow")
@@ -192,6 +233,8 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             cprint(f"  - sra_mask_ratio: {self.sra_mask_ratio} ({self.sra_num_mask_groups} group(s))", "yellow")
             cprint(f"  - sra_teacher_t: {self.sra_teacher_t}", "yellow")
             cprint(f"  - sra_loss_type: {self.sra_loss_type}", "yellow")
+            cprint(f"  - sra_teacher_horizon_shift: {self.sra_teacher_horizon_shift}", "yellow")
+            cprint(f"  - sra_teacher_chunk_shift_steps: {self.sra_teacher_chunk_shift_steps}", "yellow")
             if self.sra_num_mask_groups > 1:
                 cprint(f"  - sra_dual_time_scheduling: {self.sra_dual_time_scheduling}", "yellow")
                 cprint(f"  - sra_attention_separation: {self.sra_attention_separation}", "yellow")
@@ -235,7 +278,18 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
 
     def _sra_align_loss(self, student_repr, teacher_repr):
         """Alignment loss between student/teacher representations, matching
-        SRA/SiT-SRA_DTS_AS's ``Simpleloss`` (loss.py)."""
+        SRA/SiT-SRA_DTS_AS's ``Simpleloss`` (loss.py).
+
+        Both representations are (B, T, D) with T the action-horizon axis.
+        When `sra_teacher_horizon_shift` > 0, student position t is aligned
+        with teacher position t + shift instead of the same position t (see
+        constructor docstring), so both tensors are trimmed to the
+        overlapping range before the loss is computed.
+        """
+        shift = self.sra_teacher_horizon_shift
+        if shift:
+            student_repr = student_repr[:, :-shift]
+            teacher_repr = teacher_repr[:, shift:]
         if self.sra_loss_type == "sml1":
             return F.smooth_l1_loss(student_repr, teacher_repr, beta=0.05)
         elif self.sra_loss_type == "l2":
@@ -276,27 +330,43 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         timestep (dual-time scheduling), and mix the per-group interpolated
         trajectories/timesteps into a single (B,T,...) sequence per token
         group id. Mirrors SRA/SiT-SRA_DTS_AS's ``SRALoss.__call__`` masked branch.
+
+        Group assignment is built at *patch* resolution (num_patches =
+        horizon // action_patch_size) so every DiTX token belongs to exactly
+        one noise-level group, matching how DiTX tokenizes the action
+        horizon once action_patch_size > 1 (patch_size=1 makes num_patches
+        == horizon, reproducing the original per-timestep grouping exactly).
+        `x_t_mixed` is still mixed at the raw (unpatched) horizon resolution
+        since it's the actual action tensor DiTX patchifies internally, so
+        `group_ids` is expanded to that resolution (`group_ids_raw`, via
+        repeat_interleave -- safe because every position within one patch
+        shares its patch's group id by construction) for that mix only.
+        `t_mixed`/`target_t_mixed` and the `group_ids` used for attention
+        separation stay at patch resolution, matching the token count DiTX's
+        forward() actually sees. See docs/action_patch.md.
         """
         batch_size, horizon = x_0.shape[0], x_0.shape[1]
         device = x_0.device
+        num_patches = horizon // self.action_patch_size
 
         group_ids = build_group_mask(
             mask_ratio=self.sra_mask_ratio,
             batch_size=batch_size,
-            seq_len=horizon,
+            seq_len=num_patches,
             device=device,
             full_sample_prob=self.sra_full_sample_prob,
-        )  # (B, T)
+        )  # (B, num_patches)
+        group_ids_raw = group_ids.repeat_interleave(self.action_patch_size, dim=1)  # (B, T)
 
         group_timesteps = self._sample_sra_group_timesteps(batch_size, device)  # list of (B,)
 
         x_t_groups = [self.linear_interpolate(x_0, x_1, t.view(-1, 1, 1)) for t in group_timesteps]
-        t_groups_tok = [t.view(-1, 1).expand(-1, horizon) for t in group_timesteps]  # (B, T) each
+        t_groups_tok = [t.view(-1, 1).expand(-1, num_patches) for t in group_timesteps]  # (B, num_patches) each
         target_t_groups_tok = [
-            self._sra_target_t_for(t).view(-1, 1).expand(-1, horizon) for t in group_timesteps
+            self._sra_target_t_for(t).view(-1, 1).expand(-1, num_patches) for t in group_timesteps
         ]
 
-        x_t_mixed = mix_group_values(x_t_groups, group_ids)
+        x_t_mixed = mix_group_values(x_t_groups, group_ids_raw)
         t_mixed = mix_group_values(t_groups_tok, group_ids)
         target_t_mixed = mix_group_values(target_t_groups_tok, group_ids)
 
@@ -305,6 +375,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             "t_mixed": t_mixed,
             "target_t_mixed": target_t_mixed,
             "group_ids": group_ids,
+            "group_ids_raw": group_ids_raw,
             "group_timesteps": group_timesteps,
         }
 
@@ -318,10 +389,19 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         and picks the *smallest* group timestep as the cleanest view for
         "self_flow"; ManiFlow's flow runs noise(t=0) -> clean(t=1), so the
         analogous "cleanest available view" is the *largest* group timestep.
+
+        Same patch/raw resolution split as `_build_sra_dts_mix`: x-space
+        mixes (`x_t_teacher`, built from (B,T,D) actions) use the raw-
+        resolution `group_ids_raw`; `t_teacher`/`mask_teacher` (passed to
+        `ema_model.model` as conditioning / the attention-separation
+        `group_ids`) stay at patch resolution to match the token count
+        DiTX's forward() sees for the teacher call too.
         """
-        group_ids = mix_out["group_ids"]
+        group_ids = mix_out["group_ids"]  # patch resolution (B, num_patches)
+        group_ids_raw = mix_out["group_ids_raw"]  # raw resolution (B, T)
         group_timesteps = mix_out["group_timesteps"]
         num_groups = len(group_timesteps)
+        num_patches = horizon // self.action_patch_size
 
         if self.sra_teacher_mask:
             mask_teacher = group_ids
@@ -331,8 +411,8 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
                     teacher_time_base = torch.maximum(teacher_time_base, t_group)
                 teacher_branch = self.linear_interpolate(x_0, x_1, teacher_time_base.view(-1, 1, 1))
                 teacher_groups = [teacher_branch] + [x_1 for _ in range(num_groups - 1)]
-                x_t_teacher = mix_group_values(teacher_groups, group_ids)
-                t_teacher = teacher_time_base.view(-1, 1).expand(-1, horizon)
+                x_t_teacher = mix_group_values(teacher_groups, group_ids_raw)
+                t_teacher = teacher_time_base.view(-1, 1).expand(-1, num_patches)
             elif self.sra_teacher_t == "same":
                 x_t_teacher = mix_out["x_t_mixed"]
                 t_teacher = mix_out["t_mixed"]
@@ -344,8 +424,8 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
                 x_t_teacher_groups = [
                     self.linear_interpolate(x_0, x_1, t.view(-1, 1, 1)) for t in teacher_groups_t
                 ]
-                x_t_teacher = mix_group_values(x_t_teacher_groups, group_ids)
-                t_teacher_groups_tok = [t.view(-1, 1).expand(-1, horizon) for t in teacher_groups_t]
+                x_t_teacher = mix_group_values(x_t_teacher_groups, group_ids_raw)
+                t_teacher_groups_tok = [t.view(-1, 1).expand(-1, num_patches) for t in teacher_groups_t]
                 t_teacher = mix_group_values(t_teacher_groups_tok, group_ids)
             else:
                 raise NotImplementedError(f"Unsupported sra_teacher_t {self.sra_teacher_t}")
@@ -360,7 +440,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             for t_group in group_timesteps[1:]:
                 teacher_time_base = torch.maximum(teacher_time_base, t_group)
             x_t_teacher = self.linear_interpolate(x_0, x_1, teacher_time_base.view(-1, 1, 1))
-            t_teacher = teacher_time_base.view(-1, 1).expand(-1, horizon)
+            t_teacher = teacher_time_base.view(-1, 1).expand(-1, num_patches)
 
         target_t_teacher = torch.zeros_like(t_teacher)
 
@@ -378,6 +458,37 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
                 return_block_output=self.sra_block_out_t,
             )
         return teacher_repr
+
+    def _prepare_sra_teacher_chunk(self, batch, flow_batchsize):
+        """
+        Inter-chunk SRA teacher input: the clean action target (x_1) and
+        vis_cond for the teacher's own, temporally shifted obs/action window
+        ("obs_shifted"/"action_shifted" in `batch`, decoded by
+        LiberoImageDataset when its sra_teacher_chunk_shift_steps matches
+        self.sra_teacher_chunk_shift_steps — see that class's docstring).
+
+        Only covers the flow-batch slice (SRA/consistency never touch the
+        rest of the batch), so the obs_encoder only runs on what's needed
+        here rather than the full batch like the student's vis_cond does.
+        Callers substitute this in place of the student's own (x_1, vis_cond)
+        wherever the teacher branch builds its x_t (see compute_loss) — the
+        teacher's own teacher_t sampling (self_flow/same/sra) and, if set,
+        sra_teacher_horizon_shift's intra-window position shift then apply on
+        top of this already time-shifted window unchanged.
+        """
+        assert 'obs_shifted' in batch and 'action_shifted' in batch, (
+            "sra_teacher_chunk_shift_steps > 0 requires the dataset to provide "
+            "'obs_shifted'/'action_shifted' — set task.dataset.sra_teacher_chunk_shift_steps "
+            "to the same value (see LiberoImageDataset)"
+        )
+        nobs_shifted = self.normalizer.normalize(batch['obs_shifted'])
+        nactions_shifted = self.normalizer['action'].normalize(
+            batch['action_shifted']).to(self.device)[:flow_batchsize]
+        this_nobs_shifted = dict_apply(
+            nobs_shifted, lambda x: x[:flow_batchsize, :self.n_obs_steps, ...].to(self.device))
+        nobs_features_shifted = self.obs_encoder(this_nobs_shifted)
+        vis_cond_shifted = nobs_features_shifted.reshape(flow_batchsize, -1, self.obs_feature_dim)
+        return nactions_shifted, vis_cond_shifted
 
     # ========= inference  ============
     def conditional_sample(self, 
@@ -763,6 +874,18 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
         sra_active_mask = self.use_sra and self.sra_num_mask_groups > 1
         sra_lang_cond = flow_target_dict['lang_cond'][:flow_batchsize] if lang_cond is not None else None
 
+        # Inter-chunk SRA teacher (see _prepare_sra_teacher_chunk): the
+        # teacher's clean-target/vis_cond default to the student's own window
+        # (x_1_teacher/vis_cond_teacher below are then just aliases with no
+        # extra compute) unless sra_teacher_chunk_shift_steps opts into a
+        # temporally shifted window instead. lang_cond is reused as-is either
+        # way — the task instruction doesn't change within one episode.
+        if self.use_sra and self.sra_teacher_chunk_shift_steps > 0:
+            x_1_teacher, vis_cond_teacher = self._prepare_sra_teacher_chunk(batch, flow_batchsize)
+        else:
+            x_1_teacher = flow_target_dict['x_1']
+            vis_cond_teacher = vis_cond[:flow_batchsize]
+
         if sra_active_mask:
             sra_mix = self._build_sra_dts_mix(flow_target_dict['x_0'], flow_target_dict['x_1'])
             v_flow_pred, student_repr = self.model(
@@ -814,8 +937,8 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
             assert ema_model is not None, "ema_model is required for SRA training"
             if sra_active_mask:
                 teacher_repr = self._compute_sra_teacher_repr(
-                    sra_mix, flow_target_dict['x_0'], flow_target_dict['x_1'],
-                    vis_cond[:flow_batchsize], sra_lang_cond, ema_model, horizon,
+                    sra_mix, flow_target_dict['x_0'], x_1_teacher,
+                    vis_cond_teacher, sra_lang_cond, ema_model, horizon,
                 )
             else:
                 # plain SRA (no masking): teacher sees a single cleaner-by-delta
@@ -836,7 +959,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
                     )
                 x_t_teacher = self.linear_interpolate(
                     flow_target_dict['x_0'],
-                    flow_target_dict['x_1'],
+                    x_1_teacher,
                     t_teacher.view(-1, 1, 1),
                 )
                 target_t_teacher = torch.zeros_like(t_teacher)  # instantaneous velocity
@@ -848,7 +971,7 @@ class ManiFlowTransformerImagePolicy(BasePolicy):
                         sample=x_t_teacher,
                         timestep=t_teacher,
                         target_t=target_t_teacher,
-                        vis_cond=vis_cond[:flow_batchsize],
+                        vis_cond=vis_cond_teacher,
                         lang_cond=sra_lang_cond,
                         return_block_output=self.sra_block_out_t,
                     )

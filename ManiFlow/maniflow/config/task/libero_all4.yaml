@@ -57,6 +57,7 @@ dataset:
   horizon: ${horizon}
   pad_before: ${eval:'${n_obs_steps}-1'}
   pad_after: ${eval:'${n_action_steps}-1'}
+  sra_teacher_chunk_shift_steps: ${sra_teacher_chunk_shift_steps}
   seed: ${training.seed}
   val_ratio: 0.02   # unused fallback -- val_tasks_per_suite below takes priority
   val_tasks_per_suite: ${task.val_tasks_per_suite}
