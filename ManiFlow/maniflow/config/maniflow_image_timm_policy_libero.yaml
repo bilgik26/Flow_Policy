@@ -16,6 +16,17 @@ obs_as_global_cond: true
 
 eval_inference_steps: [10]
 
+# 0 (default): SRA's alignment teacher sees the same obs/action window as the
+# student. N > 0: the teacher instead sees a window starting N raw timesteps
+# later in the same episode ("obs_shifted"/"action_shifted", decoded by
+# task.dataset -- see LiberoImageDataset's sra_teacher_chunk_shift_steps
+# below), i.e. an actual *different* chunk rather than a reindex of the same
+# one. Composes with policy.sra_teacher_horizon_shift (an intra-chunk
+# position shift applied on top of whichever window this picks). Shared
+# between policy and task.dataset since both need the same value -- see
+# docs/sra_dts_as.md.
+sra_teacher_chunk_shift_steps: 0
+
 policy:
   _target_: maniflow.policy.maniflow_image_policy.ManiFlowTransformerImagePolicy
   block_type: "DiTX"
@@ -26,6 +37,15 @@ policy:
   max_lang_cond_len: 1024
   qkv_bias: false
   qk_norm: false
+
+  # Action patchify: group `action_patch_size` consecutive action-horizon
+  # steps into one DiTX transformer token, (B,T,action_dim) ->
+  # (B,T/action_patch_size,action_dim*action_patch_size), expanded back after
+  # the model's final layer (see DiTX.forward). horizon (${horizon}) must be
+  # divisible by this value -- with horizon=10 that's 1, 2, 5, or 10.
+  # 1 (default) = no patching, one token per raw horizon step. Override e.g.
+  # via `policy.action_patch_size=2` on the command line.
+  action_patch_size: 1
 
   language_conditioned: false
   pre_norm_modality: false
@@ -58,6 +78,11 @@ policy:
   sra_full_sample_prob: 0.0
   sra_teacher_t: "self_flow"    # "self_flow" | "same" | "sra"
   sra_loss_type: "sml1"         # "sml1" | "l2" | "l1" | "cos"
+  # 0 (default): align student_repr[:, t] with teacher_repr[:, t] (same
+  # action-chunk position). Set to a positive integer N to instead align
+  # student_repr[:, t] with teacher_repr[:, t+N] (N action-chunk steps ahead).
+  sra_teacher_horizon_shift: 0
+  sra_teacher_chunk_shift_steps: ${sra_teacher_chunk_shift_steps}
 
   sample_t_mode_flow: "beta"
   sample_t_mode_consistency: "discrete"

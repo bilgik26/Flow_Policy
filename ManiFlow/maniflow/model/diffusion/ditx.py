@@ -85,6 +85,7 @@ class DiTX(nn.Module):
         language_model: str = "t5-small",
         use_sra: bool = False,
         attention_separation: bool = False,
+        patch_size: int = 1,
     ):
         super().__init__()
         self.n_obs_steps = n_obs_steps
@@ -104,10 +105,21 @@ class DiTX(nn.Module):
         self.T = T
         self.horizon = horizon
 
+        # Action patchify: group `patch_size` consecutive action-horizon steps
+        # into one transformer token, (B, T, D) -> (B, T/patch_size, D*patch_size),
+        # expanded back after the final layer (see forward()). The non-convolutional
+        # 1D analogue of ViT's Conv2d(stride=patch_size). patch_size=1 (default) is
+        # one token per raw horizon step. See docs/action_patch.md.
+        assert T % patch_size == 0, \
+            f"horizon={T} must be divisible by patch_size={patch_size}"
+        self.patch_size = patch_size
+        self.num_patches = T // patch_size
+        self.output_dim = output_dim
+
         # input embedding stem
         self.hidden_dim = n_emb
-        self.input_emb = nn.Linear(input_dim, n_emb)
-        self.pos_emb = nn.Parameter(torch.zeros(1, T, n_emb))
+        self.input_emb = nn.Linear(input_dim * patch_size, n_emb)
+        self.pos_emb = nn.Parameter(torch.zeros(1, self.num_patches, n_emb))
         self.vis_cond_obs_emb = nn.Linear(cond_dim, n_emb) # visual condition observation embedding
         self.vis_cond_pos_embed = nn.Parameter(
             torch.zeros(1, visual_cond_len * n_obs_steps, n_emb)
@@ -166,7 +178,7 @@ class DiTX(nn.Module):
                     f"num heads {n_head}, mlp ratio {mlp_ratio}, dropout {p_drop_attn}, qkv_bias {qkv_bias}, qk_norm {qk_norm}", "cyan")
         
         # Final Layer
-        self.final_layer = FinalLayer(n_emb, output_dim)
+        self.final_layer = FinalLayer(n_emb, output_dim * patch_size)
 
         # SRA (Self-Representation Alignment) student-only predictor head,
         # see SRA/DiT-SRA's SimpleHead. Applied only when apply_sra_head=True
@@ -418,22 +430,24 @@ class DiTX(nn.Module):
         """
         Forward pass of the DiTX model.
         Input:
-            x: (B,T,input_dim)
-            timestep: (B,), (B,T), or scalar - maniflow time step t. A (B,T)
-                tensor gives every action-horizon position its own timestep,
+            x: (B,T,input_dim), always at raw horizon resolution. Patchified
+                internally into N = T // patch_size tokens (N == T when
+                patch_size == 1).
+            timestep: (B,), (B,N), or scalar - maniflow time step t. A (B,N)
+                tensor gives every action-horizon token its own timestep,
                 which is how SRA/DTS mixed-noise-level training feeds a single
                 sequence built from multiple noise levels (see
                 ManiFlowTransformerImagePolicy._build_sra_dts_mix).
-            target_t: (B,), (B,T), or scalar, the target absolute or relative
-                time for the consistency flow training process (same (B,T)
+            target_t: (B,), (B,N), or scalar, the target absolute or relative
+                time for the consistency flow training process (same (B,N)
                 per-token option as `timestep`).
             vis_cond: (B,T, vis_cond_dim)
             lang_cond: (B,) or list of strings, language condition input
-            group_ids: optional (B,T) long tensor of token-group ids. Only
+            group_ids: optional (B,N) long tensor of token-group ids. Only
                 affects the model when `attention_separation=True`: cross-group
                 self-attention is then blocked, matching SRA/SiT-SRA_DTS_AS's
                 GroupSeparatedAttention. Ignored (no effect) otherwise - the
-                (B,T) mixing of `sample`/`timestep`/`target_t` across groups
+                mixing of `sample`/`timestep`/`target_t` across groups
                 already happens on the caller side.
             return_block_output: if set, also return the hidden state after this many
                 blocks have been processed (1-indexed, matching SRA/DiT-SRA's `ad`
@@ -448,10 +462,11 @@ class DiTX(nn.Module):
         """
 
         # process input
-        input_emb = self.input_emb(sample) # (B, T, n_emb)
-        x = input_emb + self.pos_emb # (B, T, n_emb)
         batch_size = sample.shape[0]
-        seq_len = self.horizon
+        seq_len = self.num_patches  # N, number of transformer tokens
+        # patchify: (B, T, input_dim) -> (B, N, patch_size * input_dim)
+        input_emb = self.input_emb(sample.reshape(batch_size, seq_len, -1)) # (B, N, n_emb)
+        x = input_emb + self.pos_emb # (B, N, n_emb)
 
         # 1. time (per-token: every block's adaLN modulation is computed
         # per-position so plain and SRA/DTS-mixed training share the same code path)
@@ -465,9 +480,9 @@ class DiTX(nn.Module):
         if timesteps.dim() == 1:
             timesteps = timesteps.expand(batch_size)
             timestep_embed = self.flow_timestep_encoder(timesteps)  # (B, n_emb)
-            timestep_embed_tok = timestep_embed.unsqueeze(1).expand(-1, seq_len, -1)  # (B, T, n_emb)
+            timestep_embed_tok = timestep_embed.unsqueeze(1).expand(-1, seq_len, -1)  # (B, N, n_emb)
         elif timesteps.dim() == 2:
-            # per-token timesteps, e.g. SRA/DTS mixed-noise-level training: (B, T)
+            # per-token timesteps, e.g. SRA/DTS mixed-noise-level training: (B, N)
             timestep_embed_tok = self.flow_timestep_encoder(timesteps.reshape(-1)).reshape(
                 timesteps.shape[0], timesteps.shape[1], -1)
             timestep_embed = timestep_embed_tok.mean(dim=1)  # reduced scalar, only for pre_norm_modality
@@ -484,7 +499,7 @@ class DiTX(nn.Module):
         if target_ts.dim() == 1:
             target_ts = target_ts.expand(batch_size)
             target_t_embed = self.flow_target_t_encoder(target_ts)  # (B, n_emb)
-            target_t_embed_tok = target_t_embed.unsqueeze(1).expand(-1, seq_len, -1)  # (B, T, n_emb)
+            target_t_embed_tok = target_t_embed.unsqueeze(1).expand(-1, seq_len, -1)  # (B, N, n_emb)
         elif target_ts.dim() == 2:
             target_t_embed_tok = self.flow_target_t_encoder(target_ts.reshape(-1)).reshape(
                 target_ts.shape[0], target_ts.shape[1], -1)
@@ -493,7 +508,7 @@ class DiTX(nn.Module):
             raise ValueError(f"target_t must be 0D/1D/2D, got shape {target_ts.shape}")
 
         time_c = self.timestep_target_t_adaptor(
-            torch.cat([timestep_embed_tok, target_t_embed_tok], dim=-1))  # (B, T, n_emb), per-token
+            torch.cat([timestep_embed_tok, target_t_embed_tok], dim=-1))  # (B, N, n_emb), per-token
         # Reduced (B, n_emb) version for AdaptiveLayerNorm's per-sample (not
         # per-token) conditioning of the vis/lang context below.
         time_c_scalar = self.timestep_target_t_adaptor(
@@ -529,15 +544,15 @@ class DiTX(nn.Module):
         # 5. transformer blocks
         intermediate = None
         for i, block in enumerate(self.blocks):
-            x = block(x, time_c, context_c, attn_mask=attn_mask)  # (B, T, n_emb)
+            x = block(x, time_c, context_c, attn_mask=attn_mask)  # (B, N, n_emb)
             if return_block_output is not None and (i + 1) == return_block_output:
                 intermediate = self.sra_head(x) if apply_sra_head and self.use_sra else x
 
         # 6. head
-        x = self.final_layer(x)
+        x = self.final_layer(x)  # (B, N, patch_size * output_dim)
 
-        # (B, T, output_dim)
-        x = x[:, -self.horizon:]  # (B, T, out_channels)
+        # un-patchify back to raw horizon resolution
+        x = x.reshape(batch_size, self.horizon, self.output_dim)  # (B, T, output_dim)
 
         if return_block_output is not None:
             return x, intermediate

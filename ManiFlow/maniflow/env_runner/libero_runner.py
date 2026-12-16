@@ -56,6 +56,27 @@ class LiberoRunner(BaseRunner):
         ``LiberoImageDataset`` held out of training -- without the dataset
         and this runner needing to communicate at construction time. Takes
         priority over ``eval_tasks``/``task_suite_name`` below when given.
+    perturbation_suites : list[str] or None
+        "libero_plus_robustness" rollout mode (used by libero_all4_plus) --
+        LIBERO task suites whose LIBERO-plus perturbation variants are pooled
+        per perturbation category (e.g. "Camera Viewpoints", "Sensor Noise"),
+        then sampled deterministically (via
+        ``maniflow.common.libero_plus_split``, seeded by
+        ``category_split_seed`` below, independent of ``training.seed``), so
+        every rollout evaluates the same variants. Each sampled variant is
+        rolled out for one episode (LIBERO-plus's own protocol), tagged
+        ``group=<category slug>``, and reported as
+        ``mean_<category>_success_rates`` (pooled across suites) by the same
+        group aggregation as "seen"/"unseen" above. Requires LIBERO-plus to be
+        the installed ``libero`` package (.venv-libero-plus) -- see
+        docs/setup_and_train_libero_plus.md. Takes priority over every other
+        mode when given.
+    episodes_per_category : int
+        Variants (== episodes) sampled per perturbation category. Only used
+        when ``perturbation_suites`` is given.
+    category_split_seed : int
+        Seed for the per-category sampling above, independent of
+        ``training.seed``. Only used when ``perturbation_suites`` is given.
     val_tasks_per_suite : int
         Per suite, how many whole tasks are held out for "unseen" eval. Must
         match ``task.dataset.val_tasks_per_suite`` for the two to agree on
@@ -136,6 +157,9 @@ class LiberoRunner(BaseRunner):
         task_split_seed: int = 0,
         seen_episodes_per_task: int = 10,
         unseen_episodes_per_task: int = 10,
+        perturbation_suites: Optional[List[str]] = None,
+        episodes_per_category: int = 10,
+        category_split_seed: int = 0,
         eval_tasks: Optional[List[dict]] = None,
         task_suite_name: Optional[str] = None,
         task_ids: Optional[List[int]] = None,
@@ -150,7 +174,13 @@ class LiberoRunner(BaseRunner):
         tqdm_interval_sec: float = 5.0,
     ):
         super().__init__(output_dir)
-        if suite_names is not None:
+        if perturbation_suites is not None:
+            from maniflow.common.libero_plus_split import sample_perturbation_eval_tasks
+
+            self.eval_tasks = sample_perturbation_eval_tasks(
+                perturbation_suites, episodes_per_category, category_split_seed
+            )
+        elif suite_names is not None:
             from libero.libero import benchmark as libero_benchmark
 
             from maniflow.common.libero_task_split import (
@@ -195,7 +225,8 @@ class LiberoRunner(BaseRunner):
             ]
         else:
             raise ValueError(
-                "LiberoRunner requires `suite_names` (seen/unseen multi-suite), "
+                "LiberoRunner requires `perturbation_suites` (LIBERO-plus "
+                "perturbation categories), `suite_names` (seen/unseen multi-suite), "
                 "`eval_tasks` (generic multi-suite), or `task_suite_name` "
                 "(single-suite)."
             )
@@ -235,8 +266,8 @@ class LiberoRunner(BaseRunner):
         suite_names = [t["task_suite_name"] for t in self.eval_tasks]
 
         all_success = []
-        # Per seen/unseen group ("seen"/"unseen", see __init__'s suite_names
-        # branch) -- only populated when eval_tasks entries actually carry a
+        # Per group ("seen"/"unseen", or a LIBERO-plus perturbation category,
+        # see __init__'s suite_names/perturbation_suites branches) -- only populated when eval_tasks entries actually carry a
         # "group" tag; empty for the plain eval_tasks/task_suite_name modes.
         all_success_by_group: dict = {}
         # "+".join(...) dedupes while preserving order, in case the same suite
